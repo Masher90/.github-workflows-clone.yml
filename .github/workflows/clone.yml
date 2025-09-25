@@ -1,33 +1,70 @@
-name: Clone Supabase DB (origin -> destination)
+name: Clonar base de datos Supabase (origen -> destino)
 
 on:
-  workflow_dispatch: {}  # lo lanzas a mano
+  workflow_dispatch: {}
 
 jobs:
-  clone:
+  clon:
     runs-on: ubuntu-latest
+    env:
+      ORIGIN_DB_HOST: ${{ secrets.ORIGIN_DB_HOST }}
+      ORIGIN_DB_PASS: ${{ secrets.ORIGIN_DB_PASS }}
+      DEST_DB_HOST: ${{ secrets.DEST_DB_HOST }}
+      DEST_DB_PASS: ${{ secrets.DEST_DB_PASS }}
+      DB_USER: postgres
+      DB_NAME: postgres
+      DB_PORT: "5432"
+      SSLMODE: require
     steps:
-      - name: Install PostgreSQL client
+      - name: Preparar entorno (PostgreSQL + utilidades)
         run: |
+          set -euxo pipefail
           sudo apt-get update
-          sudo apt-get install -y postgresql-client
+          sudo apt-get install -y postgresql-client dnsutils netcat-openbsd
 
-      - name: Prepare destination extensions (uuid-ossp, pgcrypto)
-        env:
-          DEST_DB_URL: ${{ secrets.DEST_DB_URL }}
+      - name: Enmascarar secretos en logs
         run: |
-          psql "$DEST_DB_URL" -v ON_ERROR_STOP=1 -c 'create extension if not exists "uuid-ossp";'
-          psql "$DEST_DB_URL" -v ON_ERROR_STOP=1 -c 'create extension if not exists "pgcrypto";'
+          echo "::add-mask::${ORIGIN_DB_PASS}"
+          echo "::add-mask::${DEST_DB_PASS}"
 
-      - name: Dump origin (custom format)
-        env:
-          ORIGIN_DB_URL: ${{ secrets.ORIGIN_DB_URL }}
+      - name: Diagnóstico DNS y conectividad
         run: |
-          pg_dump --dbname="$ORIGIN_DB_URL" -Fc --no-owner --no-acl -f supabase_full.dump
+          set -euxo pipefail
+          echo "Origen: ${ORIGIN_DB_HOST}  Destino: ${DEST_DB_HOST}"
+          getent hosts "${ORIGIN_DB_HOST}" || true
+          getent hosts "${DEST_DB_HOST}" || true
+          nc -vz -w 5 "${ORIGIN_DB_HOST}" "${DB_PORT}" || true
+          nc -vz -w 5 "${DEST_DB_HOST}" "${DB_PORT}" || true
+
+      - name: Comprobar versión de cliente
+        run: |
+          set -euxo pipefail
+          psql --version
+          pg_dump --version
+          pg_restore --version
+
+      - name: Crear extensiones en DESTINO (por si faltan)
+        run: |
+          set -euxo pipefail
+          PGPASSWORD="${DEST_DB_PASS}" psql \
+            -h "${DEST_DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d "${DB_NAME}" -v ON_ERROR_STOP=1 \
+            -c 'create extension if not exists "uuid-ossp";'
+          PGPASSWORD="${DEST_DB_PASS}" psql \
+            -h "${DEST_DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d "${DB_NAME}" -v ON_ERROR_STOP=1 \
+            -c 'create extension if not exists "pgcrypto";'
+
+      - name: Dump ORIGEN (formato custom)
+        run: |
+          set -euxo pipefail
+          PGPASSWORD="${ORIGIN_DB_PASS}" pg_dump \
+            -h "${ORIGIN_DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d "${DB_NAME}" \
+            -Fc --no-owner --no-acl -f supabase_full.dump -v
           ls -lh supabase_full.dump
+          test -s supabase_full.dump || { echo "::error::El dump está vacío"; exit 2; }
 
-      - name: Restore into destination
-        env:
-          DEST_DB_URL: ${{ secrets.DEST_DB_URL }}
+      - name: Restore en DESTINO
         run: |
-          pg_restore --dbname="$DEST_DB_URL" --no-owner --no-acl --jobs=4 supabase_full.dump
+          set -euxo pipefail
+          PGPASSWORD="${DEST_DB_PASS}" pg_restore \
+            -h "${DEST_DB_HOST}" -p "${DB_PORT}" -U "${DB_USER}" -d "${DB_NAME}" \
+            --no-owner --no-acl --jobs=$(nproc) supabase_full.dump -v
